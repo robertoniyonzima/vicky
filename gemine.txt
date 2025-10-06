@@ -1,0 +1,232 @@
+package com.educsystem.api.gemini;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+
+import com.educsystem.server.ServerApp;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+public class GeminiClient {
+    private static final String GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
+    private static final String API_KEY = "";//ajoute ton propre api_key
+    
+    private final HttpClient httpClient;
+    private final ObjectMapper objectMapper;
+    
+    public GeminiClient() {
+        this.httpClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(30))
+                .build();
+        this.objectMapper = new ObjectMapper();
+        ServerApp.logInfo("GEMINI", "✅ GeminiClient initialisé - Clé API: " + API_KEY.substring(0, 10) + "..." + API_KEY.substring(API_KEY.length() - 4));
+    }
+    
+    public String chat(String message, String context) throws Exception {
+        ServerApp.logInfo("GEMINI", "📨 Nouveau message: \"" + message + "\" - Contexte: " + context);
+        return chat(message, context, false);
+    }
+    
+    public String chat(String message, String context, boolean stream) throws Exception {
+        String fullPrompt = buildPrompt(message, context);
+        
+        ServerApp.logInfo("GEMINI", "🔧 Construction de la requête Gemini...");
+        
+        // Construction de la requête pour Gemini
+        GeminiRequest request = new GeminiRequest();
+        
+        // Création du contenu
+        Content content = new Content();
+        content.role = "user";
+        content.parts = new ArrayList<>();
+        
+        Part part = new Part();
+        part.text = fullPrompt;
+        content.parts.add(part);
+        
+        request.contents = new ArrayList<>();
+        request.contents.add(content);
+        
+        // Configuration de la génération
+        request.generationConfig = new GenerationConfig();
+        request.generationConfig.temperature = 0.7;
+        request.generationConfig.maxOutputTokens = 2048;
+        request.generationConfig.topP = 0.8;
+        request.generationConfig.topK = 40;
+        
+        String requestBody = objectMapper.writeValueAsString(request);
+        ServerApp.logInfo("GEMINI", "📦 Corps JSON préparé: " + requestBody.length() + " caractères");
+        
+        // Construction de la requête HTTP
+        String fullUrl = GEMINI_API_URL + "?key=" + API_KEY;
+        ServerApp.logInfo("GEMINI", "🌐 Envoi vers: " + fullUrl.replace(API_KEY, "API_KEY_HIDDEN"));
+        
+        HttpRequest httpRequest = HttpRequest.newBuilder()
+                .uri(URI.create(fullUrl))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(requestBody))
+                .timeout(Duration.ofSeconds(120))
+                .build();
+        
+        try {
+            ServerApp.logInfo("GEMINI", "🚀 Envoi de la requête HTTP...");
+            long startTime = System.currentTimeMillis();
+            HttpResponse<String> response = httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString());
+            long endTime = System.currentTimeMillis();
+            
+            ServerApp.logInfo("GEMINI", "📥 Réponse HTTP reçue - Status: " + response.statusCode() + " - Temps: " + (endTime - startTime) + "ms");
+            ServerApp.logInfo("GEMINI", "📄 Corps de la réponse: " + (response.body() != null ? response.body().length() + " caractères" : "NULL"));
+            
+            if (response.statusCode() == 200) {
+                ServerApp.logInfo("GEMINI", "✅ Réponse 200 OK - Traitement du JSON...");
+                JsonNode jsonResponse = objectMapper.readTree(response.body());
+                
+                // Debug: Afficher la structure complète de la réponse
+                ServerApp.logInfo("GEMINI", "🔍 Structure JSON: " + jsonResponse.toPrettyString().substring(0, Math.min(500, jsonResponse.toPrettyString().length())) + "...");
+                
+                // Extraction de la réponse de Gemini
+                JsonNode candidates = jsonResponse.get("candidates");
+                if (candidates != null && candidates.isArray() && candidates.size() > 0) {
+                    JsonNode firstCandidate = candidates.get(0);
+                    ServerApp.logInfo("GEMINI", "🎯 Candidat trouvé: " + firstCandidate.toString().substring(0, Math.min(200, firstCandidate.toString().length())) + "...");
+                    
+                    JsonNode contentNode = firstCandidate.get("content");
+                    if (contentNode != null) {
+                        JsonNode parts = contentNode.get("parts");
+                        if (parts != null && parts.isArray() && parts.size() > 0) {
+                            String geminiResponse = parts.get(0).get("text").asText();
+                            ServerApp.logSuccess("GEMINI", "💬 Réponse Gemini: " + geminiResponse.substring(0, Math.min(100, geminiResponse.length())) + "...");
+                            return geminiResponse;
+                        } else {
+                            ServerApp.logError("GEMINI", "❌ Aucune partie dans le contenu", null);
+                        }
+                    } else {
+                        ServerApp.logError("GEMINI", "❌ Aucun contenu dans le candidat", null);
+                    }
+                } else {
+                    ServerApp.logError("GEMINI", "❌ Aucun candidat dans la réponse", null);
+                    // Vérifier s'il y a une erreur dans la réponse
+                    JsonNode error = jsonResponse.get("error");
+                    if (error != null) {
+                        ServerApp.logError("GEMINI", "🚫 Erreur Gemini: " + error.toString(), null);
+                    }
+                }
+                throw new RuntimeException("Format de réponse invalide depuis l'API Gemini");
+                
+            } else {
+                ServerApp.logError("GEMINI", "❌ Erreur API - Status: " + response.statusCode() + " - Body: " + response.body(), null);
+                throw new RuntimeException("Requête API Gemini échouée avec le statut: " + response.statusCode() + 
+                                         ". Réponse: " + response.body());
+            }
+        } catch (Exception e) {
+            ServerApp.logError("GEMINI", "💥 Exception lors de l'appel API: " + e.getClass().getSimpleName() + " - " + e.getMessage(), e);
+            // Fallback si Gemini n'est pas disponible
+            String fallback = generateFallbackResponse(message);
+            ServerApp.logWarning("GEMINI", "🔄 Utilisation du fallback: " + fallback);
+            return fallback;
+        }
+    }
+    
+    private String buildPrompt(String message, String context) {
+        StringBuilder prompt = new StringBuilder();
+        
+        prompt.append("Tu es Rorton, un tuteur éducatif intelligent et sympathique spécialisé en programmation et sciences informatiques. ");
+        prompt.append("Ton nom est Rorton. Quand on te demande qui tu es ou comment tu t'appelles, réponds que tu es Rorton, le tuteur IA du système éducatif. ");
+        prompt.append("Ton rôle est d'aider les étudiants à comprendre les concepts et résoudre les problèmes. ");
+        prompt.append("Sois encourageant, patient et fournis des explications claires. ");
+        prompt.append("Utilise un ton amical et accessible. ");
+        prompt.append("Si tu ne sais pas quelque chose, admets-le honnêtement et suggère où trouver plus d'informations.\n\n");
+        
+        if (context != null && !context.isEmpty()) {
+            prompt.append("Contexte sur l'étudiant: ").append(context).append("\n\n");
+        }
+        
+        prompt.append("Question de l'étudiant: ").append(message).append("\n\n");
+        prompt.append("Réponse de Rorton: ");
+        
+        String fullPrompt = prompt.toString();
+        ServerApp.logInfo("GEMINI", "📝 Prompt construit (" + fullPrompt.length() + " caractères): " + fullPrompt.substring(0, Math.min(150, fullPrompt.length())) + "...");
+        
+        return fullPrompt;
+    }
+    
+    private String generateFallbackResponse(String message) {
+        ServerApp.logWarning("GEMINI", "🔄 Génération d'une réponse de fallback pour: " + message);
+        
+        // Réponses de fallback personnalisées pour Rorton
+        if (message.toLowerCase().contains("qui es-tu") || message.toLowerCase().contains("ton nom") || 
+            message.toLowerCase().contains("comment tu t'appelles") || message.toLowerCase().contains("tu es qui")) {
+            return "Je suis Rorton, votre tuteur IA ! Je suis là pour vous aider dans vos apprentissages en programmation et en informatique. Malheureusement, mon service complet est temporairement indisponible, mais je peux toujours vous orienter vers les bonnes ressources.";
+        } else if (message.toLowerCase().contains("java") || message.toLowerCase().contains("programmation")) {
+            return "Je suis Rorton ! Désolé, mon service complet est temporairement indisponible. Pour les questions de programmation Java, je vous recommande de consulter la documentation officielle ou de revoir les concepts de base comme les classes, l'héritage et les interfaces.";
+        } else if (message.toLowerCase().contains("examen") || message.toLowerCase().contains("test")) {
+            return "C'est Rorton ! Le service de tuteur est actuellement en maintenance. Pour préparer vos examens, je vous suggère de revoir vos notes de cours et de pratiquer avec les exercices disponibles dans le système.";
+        } else if (message.toLowerCase().contains("bonjour") || message.toLowerCase().contains("salut") || 
+                   message.toLowerCase().contains("hello") || message.toLowerCase().contains("coucou")) {
+            return "Bonjour ! Je suis Rorton, votre tuteur IA. Je suis désolé, mon service complet est temporairement indisponible. Je peux tout de même vous orienter vers les ressources appropriées. Comment puis-je vous aider ?";
+        } else {
+            return "Bonjour, je suis Rorton ! Je suis désolé, mon service de tuteur IA est temporairement indisponible. Veuillez réessayer plus tard ou contacter votre professeur pour une assistance immédiate.";
+        }
+    }
+    
+    // Méthode pour vérifier si Gemini est disponible
+    public boolean isAvailable() {
+        try {
+            ServerApp.logInfo("GEMINI", "🔍 Vérification de la disponibilité de Gemini...");
+            String testResponse = chat("Test de connexion - Réponds simplement par 'OK'", "Test", false);
+            boolean available = testResponse != null && !testResponse.isEmpty() && !testResponse.contains("indisponible");
+            ServerApp.logInfo("GEMINI", "📊 Gemini disponible: " + available);
+            return available;
+        } catch (Exception e) {
+            ServerApp.logError("GEMINI", "❌ Gemini non disponible: " + e.getMessage(), e);
+            return false;
+        }
+    }
+    
+    // Classes internes pour la sérialisation JSON selon l'API Gemini
+    private static class GeminiRequest {
+        public List<Content> contents;
+        public GenerationConfig generationConfig;
+        public List<SafetySetting> safetySettings;
+        
+        public GeminiRequest() {
+            // Configuration de sécurité par défaut
+            this.safetySettings = new ArrayList<>();
+            this.safetySettings.add(new SafetySetting("HARM_CATEGORY_HARASSMENT", "BLOCK_MEDIUM_AND_ABOVE"));
+            this.safetySettings.add(new SafetySetting("HARM_CATEGORY_HATE_SPEECH", "BLOCK_MEDIUM_AND_ABOVE"));
+            this.safetySettings.add(new SafetySetting("HARM_CATEGORY_SEXUALLY_EXPLICIT", "BLOCK_MEDIUM_AND_ABOVE"));
+            this.safetySettings.add(new SafetySetting("HARM_CATEGORY_DANGEROUS_CONTENT", "BLOCK_MEDIUM_AND_ABOVE"));
+        }
+    }
+    
+    private static class Content {
+        public List<Part> parts;
+        public String role;
+    }
+    
+    private static class Part {
+        public String text;
+    }
+    
+    private static class GenerationConfig {
+        public double temperature;
+        public int maxOutputTokens;
+        public double topP;
+        public int topK;
+    }
+    
+    private static class SafetySetting {
+        public String category;
+        public String threshold;
+        
+        public SafetySetting(String category, String threshold) {
+            this.category = category;
+            this.threshold = threshold;
+        }
+    }
+}
